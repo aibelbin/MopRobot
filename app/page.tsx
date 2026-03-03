@@ -1,65 +1,219 @@
-import Image from "next/image";
+"use client";
+
+import { useState, useCallback, useRef, useEffect } from "react";
+import RobotFace from "@/components/RobotFace";
+
+type Mode = "idle" | "listening" | "thinking" | "speaking";
+
+// Extend Window for vendor-prefixed SpeechRecognition
+interface SpeechRecognitionEvent {
+  results: SpeechRecognitionResultList;
+  resultIndex: number;
+}
+
+interface SpeechRecognitionInstance extends EventTarget {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  start(): void;
+  stop(): void;
+  abort(): void;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  onstart: (() => void) | null;
+}
+
+declare global {
+  interface Window {
+    SpeechRecognition: new () => SpeechRecognitionInstance;
+    webkitSpeechRecognition: new () => SpeechRecognitionInstance;
+  }
+}
 
 export default function Home() {
+  const [mode, setMode] = useState<Mode>("idle");
+  const [muted, setMuted] = useState(true);
+
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const isMutedRef = useRef(true);
+  const modeRef = useRef<Mode>("idle");
+
+  // Keep refs in sync with state
+  useEffect(() => {
+    isMutedRef.current = muted;
+  }, [muted]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  // ---- Speech Recognition ----
+  const startListening = useCallback(() => {
+    if (isMutedRef.current) return;
+
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      console.warn("SpeechRecognition API not supported in this browser.");
+      return;
+    }
+
+    // Clean up any existing instance
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // ignore
+      }
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = "en-IN";
+    recognition.interimResults = false;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+    recognitionRef.current = recognition;
+
+    recognition.onstart = () => {
+      if (!isMutedRef.current) {
+        setMode("listening");
+      }
+    };
+
+    recognition.onresult = (event: SpeechRecognitionEvent) => {
+      const transcript = event.results[0]?.[0]?.transcript;
+      if (transcript && !isMutedRef.current) {
+        setMode("thinking");
+        sendToAPI(transcript);
+      }
+    };
+
+    recognition.onerror = (event: { error: string }) => {
+      console.warn("Speech recognition error:", event.error);
+      // On "no-speech" or "aborted", restart if still unmuted
+      if (!isMutedRef.current && event.error !== "not-allowed") {
+        setTimeout(() => startListening(), 300);
+      } else {
+        setMode("idle");
+      }
+    };
+
+    recognition.onend = () => {
+      // If we're still in listening mode and unmuted, restart
+      if (!isMutedRef.current && modeRef.current === "listening") {
+        setTimeout(() => startListening(), 300);
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch (e) {
+      console.warn("Failed to start recognition:", e);
+    }
+  }, []);
+
+  // ---- API Call ----
+  const sendToAPI = useCallback(async (message: string) => {
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message }),
+      });
+
+      if (!res.ok) {
+        console.error("API error:", res.status);
+        setMode("idle");
+        if (!isMutedRef.current) {
+          setTimeout(() => startListening(), 500);
+        }
+        return;
+      }
+
+      const data = await res.json();
+      if (data.reply && !isMutedRef.current) {
+        speak(data.reply);
+      } else {
+        setMode("idle");
+        if (!isMutedRef.current) {
+          setTimeout(() => startListening(), 500);
+        }
+      }
+    } catch (error) {
+      console.error("Failed to call API:", error);
+      setMode("idle");
+      if (!isMutedRef.current) {
+        setTimeout(() => startListening(), 500);
+      }
+    }
+  }, []);
+
+  // ---- TTS ----
+  const speak = useCallback((text: string) => {
+    if (isMutedRef.current) return;
+
+    // Cancel any ongoing speech
+    window.speechSynthesis.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1;
+    utterance.pitch = 1;
+
+    utterance.onstart = () => {
+      setMode("speaking");
+    };
+
+    utterance.onend = () => {
+      setMode("idle");
+      // After speaking, start listening again if unmuted
+      if (!isMutedRef.current) {
+        setTimeout(() => startListening(), 400);
+      }
+    };
+
+    utterance.onerror = () => {
+      setMode("idle");
+      if (!isMutedRef.current) {
+        setTimeout(() => startListening(), 400);
+      }
+    };
+
+    window.speechSynthesis.speak(utterance);
+  }, []);
+
+  // ---- Face Click Handler ----
+  const handleFaceClick = useCallback(() => {
+    const newMuted = !muted;
+    setMuted(newMuted);
+    isMutedRef.current = newMuted;
+
+    if (newMuted) {
+      // Muting: stop everything
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+      window.speechSynthesis.cancel();
+      setMode("idle");
+    } else {
+      // Unmuting: start listening
+      startListening();
+    }
+  }, [muted, startListening]);
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex min-h-screen w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+    <div className="app-container">
+      <RobotFace mode={mode} onClick={handleFaceClick} />
+      <div className="status-label" data-mode={mode}>
+        {muted ? "tap to start" : mode}
+      </div>
     </div>
   );
 }
